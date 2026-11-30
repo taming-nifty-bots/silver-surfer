@@ -117,8 +117,8 @@ class Collection:
                         updated.pop(key, None)
                     self.check_indexes(updated, exclude=doc["_id"])
                     self.docs[doc["_id"]] = updated
-                    return SimpleNamespace(modified_count=1)
-            return SimpleNamespace(modified_count=0)
+                    return SimpleNamespace(matched_count=1, modified_count=int(updated != doc))
+            return SimpleNamespace(matched_count=0, modified_count=0)
 
     def replace_one(self, query, replacement):
         with self.lock:
@@ -296,8 +296,9 @@ class PaperStateTests(unittest.TestCase):
         paper_state.mark_position(other, short, 96000, "2026-11-13 10:01:10")
         marked = paper_state.create_state(other)["position"]
         self.assertEqual((marked["running_pnl"], marked["max_pnl_reached"]), (3000, 3000))
-        with self.assertRaises(RuntimeError):
-            paper_state.mark_position(other, short, 96000, "2026-11-13 10:01:11")
+        paper_state.mark_position(other, short, 96000, "2026-11-13 10:01:11")
+        self.assertEqual(paper_state.create_state(other)["position"]["last_mark"],
+                         "2026-11-13 10:01:11")
 
     def test_legacy_trade_starts_tracking_only_when_first_marked(self):
         position = self.open()
@@ -337,12 +338,35 @@ class PaperStateTests(unittest.TestCase):
                   "2026-11-13 17:01:01", "2026-11-13 17:01:02")
         self.assertEqual(len(self.trades.docs), 2)
 
-    def test_checkpoint_rejects_stale_worker(self):
+    def test_repeated_checkpoint_and_mark_without_a_version_counter(self):
+        self.open()
+        state = paper_state.create_state(self.trades)
+        self.assertNotIn("version", state["position"])
+        paper_state.initialize_store(self.trades)
+        paper_state.checkpoint_signal(self.trades, state, "2026-11-13 10:01:00")
+        paper_state.checkpoint_signal(self.trades, state, "2026-11-13 10:01:00")
+        state = paper_state.create_state(self.trades)
+        paper_state.mark_position(self.trades, state["position"], 99000, "2026-11-13 10:01:30")
+        paper_state.mark_position(self.trades, state["position"], 99000, "2026-11-13 10:01:30")
+        self.assertNotIn("version", paper_state.create_state(self.trades)["position"])
+
+    def test_checkpoint_rejects_a_closed_trade(self):
         self.open()
         old = paper_state.create_state(self.trades)
-        paper_state.checkpoint_signal(self.trades, old, "2026-11-13 10:01:00")
+        self.close()
         with self.assertRaises(RuntimeError):
             paper_state.checkpoint_signal(self.trades, old, "2026-11-13 10:01:00")
+
+    def test_closing_legacy_snapshot_does_not_restore_a_removed_counter(self):
+        position = self.open()
+        self.trades.update_one({"_id": position["_id"]}, {"$set": {"version": 7}})
+        state = paper_state.create_state(self.trades)
+        self.trades.update_one({"_id": position["_id"]}, {"$unset": {"version": ""}})
+        closed = paper_state.close_position(self.trades, state, "channel10", quote(),
+                                           "2026-11-13 10:02:01", "2026-11-13 10:02:02")
+        self.assertNotIn("version", closed)
+        self.assertNotIn("version", self.trades.find_one({"_id": position["_id"]}))
+        self.assertEqual(closed["strategy_version"], position["strategy_version"])
 
     def test_stale_close_fails_after_another_worker_closes(self):
         self.open()
@@ -1169,6 +1193,7 @@ class LiveExecutorTests(unittest.TestCase):
         trade = self.claim()
         self.assertEqual(trade["strategy_state"], "pending")
         self.assertNotIn("entry_price", trade)
+        self.assertNotIn("version", trade)
         self.assertEqual(self.trades.find_one({"_id": trade["_id"]})["strategy_state"], "pending")
         self.assertEqual(self.orders.docs, {})
 

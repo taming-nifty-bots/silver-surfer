@@ -80,7 +80,7 @@ def initialize_store(trades):
     for trade in trades.find({}):
         state = trade.get("strategy_state")
         if (state not in ("pending", "active", "closing", "aborted", "closed")
-                or not all(key in trade for key in ("_id", "session", "entry_date", "version"))
+                or not all(key in trade for key in ("_id", "session", "entry_date"))
                 or ("id" in trade and trade["_id"] != trade["id"])
                 or trade["session"] not in ("morning", "evening")):
             raise RuntimeError("Legacy or invalid paper data; reconcile and migrate before startup")
@@ -94,7 +94,7 @@ def initialize_store(trades):
                 raise RuntimeError("Invalid paper exit time; reconcile before startup")
         if state == "closed" and "id" in trade:
             result = trades.update_one({"_id": trade["_id"], "id": trade["_id"],
-                                        "version": trade["version"], "strategy_state": "closed"},
+                                        "strategy_state": "closed"},
                                        {"$unset": {"id": ""}})
             if result.modified_count != 1:
                 raise RuntimeError("Could not remove duplicate ID from closed paper trade")
@@ -202,7 +202,7 @@ def open_position(trades, state, signal, contract, quantity, quote, started_at, 
                     entry_timestamp=str(received), entry_quote=fill,
                     entry_signal=str(asof), signal_doc_id=f"silver:{signal['session']}",
                     last_checked_asof=str(asof),
-                    strategy_state="active", version=0,
+                    strategy_state="active",
                     pnl=0.0, net_pnl=None, running_pnl=0.0,
                     max_pnl_reached=0.0, min_pnl_reached=0.0,
                     last_mark=str(received), pnl_tracking_since=str(received),
@@ -228,11 +228,11 @@ def mark_position(trades, position, price, marked_at):
     if "pnl_tracking_since" not in position:
         values["pnl_tracking_since"] = str(marked)
     result = trades.update_one(
-        {"_id": position["_id"], "version": position["version"], "strategy_state": "active"},
+        {"_id": position["_id"], "strategy_state": "active"},
         {"$set": values, "$max": {"max_pnl_reached": gross},
-         "$min": {"min_pnl_reached": gross}, "$inc": {"version": 1}})
-    if result.modified_count != 1:
-        raise RuntimeError("Paper P&L mark lost a concurrent trade update")
+         "$min": {"min_pnl_reached": gross}})
+    if result.matched_count != 1:
+        raise RuntimeError("P&L mark requires the trade to remain active")
 
 
 def checkpoint_signal(trades, state, asof):
@@ -242,14 +242,11 @@ def checkpoint_signal(trades, state, asof):
     current = valid_time(asof)
     if current < valid_time(position["last_checked_asof"]):
         raise ValueError("Cannot move the position checkpoint backwards")
-    result = trades.update_one({"_id": position["_id"], "version": position["version"],
-                                "strategy_state": "active"},
-                               {"$set": {"last_checked_asof": str(current)},
-                                "$inc": {"version": 1}})
-    if result.modified_count != 1:
-        raise RuntimeError("Paper checkpoint lost a concurrent state update")
-    return dict(state, position=dict(position, last_checked_asof=str(current),
-                                     version=position["version"] + 1))
+    result = trades.update_one({"_id": position["_id"], "strategy_state": "active"},
+                               {"$set": {"last_checked_asof": str(current)}})
+    if result.matched_count != 1:
+        raise RuntimeError("Signal checkpoint requires the trade to remain active")
+    return dict(state, position=dict(position, last_checked_asof=str(current)))
 
 
 def close_position(trades, state, reason, quote, started_at, received_at):
@@ -268,7 +265,7 @@ def close_position(trades, state, reason, quote, started_at, received_at):
     charges = sum_charges(
         silver_micro_estimated_order_charges(position["side"], position["entry_price"], position["quantity"]),
         silver_micro_estimated_order_charges(side, fill["price"], position["quantity"]))
-    trade = dict(position, strategy_state="closed", version=position["version"] + 1,
+    trade = dict(position, strategy_state="closed",
                  exit_price=fill["price"],
                  exit_date=str(received.date()), exit_time=received.strftime("%H:%M:%S"),
                  exit_timestamp=str(received), exit_quote=fill, exit_reason=reason,
@@ -277,13 +274,13 @@ def close_position(trades, state, reason, quote, started_at, received_at):
                  min_pnl_reached=min(position.get("min_pnl_reached", pnl), pnl),
                  charges=charges, net_pnl=money(pnl - charges["total"]))
     trade.pop("id", None)
+    trade.pop("version", None)
     values = dict(trade)
     del values["_id"]
-    result = trades.update_one({"_id": position["_id"], "version": position["version"],
-                                "strategy_state": "active"},
-                               {"$set": values, "$unset": {"id": ""}})
-    if result.modified_count != 1:
-        raise RuntimeError("Paper exit lost a concurrent state update; no fill recorded")
+    result = trades.update_one({"_id": position["_id"], "strategy_state": "active"},
+                               {"$set": values, "$unset": {"id": "", "version": ""}})
+    if result.matched_count != 1:
+        raise RuntimeError("Paper exit requires an active trade; no fill recorded")
     return trade
 
 
@@ -458,7 +455,7 @@ def claim_live_entry(trades, state, signal, contract, quantity, now):
                 expiry=contract["expiry"], lot_size=contract["lot_size"],
                 quantity=quantity, requested_quantity=quantity,
                 entry_date=day, entry_signal=str(asof), signal_doc_id=f"silver:{signal['session']}",
-                strategy_state="pending", version=0)
+                strategy_state="pending")
     try:
         trades.insert_one(trade.copy())
     except DuplicateKeyError as error:
@@ -472,12 +469,13 @@ def confirm_live_entry(conn, trades, orders, trade, now, report=None):
                                trade["side"], trade["quantity"], "ENTRY", now, report=report)
     filled = order["filledQty"]
     if filled == 0:
-        trades.update_one(
-            {"_id": trade["_id"], "version": trade["version"], "strategy_state": "pending"},
+        result = trades.update_one(
+            {"_id": trade["_id"], "strategy_state": "pending"},
             {"$set": dict(strategy_state="aborted",
                           exit_reason=f"Entry {order['orderStatus']} without fills: "
-                          f"{order.get('omsErrorDescription', '')}; session slot consumed"),
-             "$inc": {"version": 1}})
+                          f"{order.get('omsErrorDescription', '')}; session slot consumed")})
+        if result.matched_count != 1:
+            raise RuntimeError("Aborted entry confirmation requires a pending trade")
         return None
     price = valid_price(order["averageTradedPrice"])
     filled_at = order.get("fill_timestamp", order.get("createTime"))
@@ -497,10 +495,10 @@ def confirm_live_entry(conn, trades, orders, trade, now, report=None):
         updates.update(strategy_state="closing",
                        exit_reason="Cancelled partial entry; flatten actual filled quantity")
     result = trades.update_one(
-        {"_id": trade["_id"], "version": trade["version"], "strategy_state": "pending"},
-        {"$set": updates, "$inc": {"version": 1}})
-    if result.modified_count != 1:
-        raise RuntimeError("Live entry confirmation lost a concurrent state update")
+        {"_id": trade["_id"], "strategy_state": "pending"},
+        {"$set": updates})
+    if result.matched_count != 1:
+        raise RuntimeError("Live entry confirmation requires a pending trade")
     return trades.find_one({"_id": trade["_id"]})
 
 
@@ -513,10 +511,10 @@ def begin_live_exit(trades, state, reason, now):
     if position["strategy_state"] != "active":
         return position
     result = trades.update_one(
-        {"_id": position["_id"], "version": position["version"], "strategy_state": "active"},
-        {"$set": dict(exit_reason=reason, strategy_state="closing"), "$inc": {"version": 1}})
-    if result.modified_count != 1:
-        raise RuntimeError("Live exit request lost a concurrent state update")
+        {"_id": position["_id"], "strategy_state": "active"},
+        {"$set": dict(exit_reason=reason, strategy_state="closing")})
+    if result.matched_count != 1:
+        raise RuntimeError("Live exit request requires an active trade")
     return trades.find_one({"_id": position["_id"]})
 
 
@@ -542,10 +540,10 @@ def confirm_live_exit(conn, trades, orders, trade, now, report=None):
                    min_pnl_reached=min(trade.get("min_pnl_reached", pnl), pnl),
                    charges=charges, net_pnl=money(pnl - charges["total"]))
     result = trades.update_one(
-        {"_id": trade["_id"], "version": trade["version"], "strategy_state": "closing"},
-        {"$set": updates, "$inc": {"version": 1}})
-    if result.modified_count != 1:
-        raise RuntimeError("Live exit confirmation lost a concurrent state update")
+        {"_id": trade["_id"], "strategy_state": "closing"},
+        {"$set": updates})
+    if result.matched_count != 1:
+        raise RuntimeError("Live exit confirmation requires a closing trade")
     return trades.find_one({"_id": trade["_id"]})
 
 

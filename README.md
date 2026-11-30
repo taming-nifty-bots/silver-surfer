@@ -118,6 +118,11 @@ executor closes a trade, although a fresh state check blocks that handoff.
 Alert channel defaults to `silver-surfer`. Paper trade
 charges are estimates, not reconciled Dhan contract-note rates.
 
+Trade documents do not contain a numeric `version` counter. Like Interceptor,
+updates use the trade ID and expected `strategy_state`; identical marks and
+checkpoints are valid no-ops. This assumes a single executor writer, not
+overlapping workers. `strategy_version` is retained to identify the Renko rules.
+
 ## Notifications (November30 update)
 
 Executor alerts identify the actual live/paper mode. Signal startup is
