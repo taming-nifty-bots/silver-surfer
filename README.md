@@ -38,8 +38,23 @@ for the current one-lot forward test. A position retains its entry quantity
 for exit and accounting even if the configured quantity later changes.
 Paper accounting currently requires the Silver Micro contract lot size to be
 one unit and rejects an unexpected contract lot size.
-At each minute boundary, the executor allows up to 15 seconds for a fresh
-signal before raising an error; fresh signals and forced exits are not delayed.
+The first session minute (09:00 / 17:00) waits for its first completed candle;
+no entry is possible yet. Per the November30 owner revision, delayed OHLC
+does not raise a freshness error or stop chart/exit evaluation. Candle API
+responses that are behind emit an informational notice with the last observed
+and completed OHLC times, expected completed time and the latest five received
+OHLC rows (or fewer if the response has fewer rows). Fresh responses do not
+send snapshots. A returned unfinished candle is identified as potentially
+included; it is not used as a completed chart candle. Signal notices occur
+per delayed API call; executor notices are limited to one per minute, with
+additional same-minute notices printed to console.
+The existing newly completed Renko-brick entry condition is retained; an old
+entry signal is not replayed. Open-position evaluation refreshes delayed
+signals from the candle API and uses the available observed data, without
+an OHLC-age gate. Unobserved moves cannot be reconstructed. Future signals,
+contract mismatches, invalid data and insufficient chart history still fail
+explicitly. Forced exits remain independent of signal freshness. Recovery
+requires an actual signal/order check and any required P&L mark to succeed.
 Daily contract and session signals reuse fixed document IDs in
 `Bots.supertrend`, alongside Interceptor's signals. Open and closed paper
 trades use `Bots.silver_surfer_<user>`; this collection contains only trades.
@@ -102,6 +117,27 @@ index means a stale concurrent executor can enter in the same minute another
 executor closes a trade, although a fresh state check blocks that handoff.
 Alert channel defaults to `silver-surfer`. Paper trade
 charges are estimates, not reconciled Dhan contract-note rates.
+
+## Notifications (November30 update)
+
+Executor alerts identify the actual live/paper mode. Signal startup is
+mode-neutral because the executor controls order placement. Entry/exit slot
+reservations are console-only; they are not reported as submitted orders.
+Routine quote, intent, submission, monitoring, 429 retry, repricing and
+broker-result phases print immediately and arrive as one timestamped Slack
+timeline after broker-result persistence. No routine Slack call sits between
+initial depth and submission. Errors/uncertain outcomes remain immediate;
+the shared monitor warns once when still unfilled/partial after two accepted
+repricings, retaining its process-local warning state across retry cycles.
+No notification counters are stored in Mongo.
+
+Fill alerts distinguish paper versus broker fills and include contract,
+side and quantity. Exit summaries include reason, estimated net P&L, gross
+P&L and itemized-charge total; fees are not contract-note verified. Both jobs
+share the root `tamingnifty==2.4.7` pin; live startup refuses missing event
+hooks. Signal recovery requires a new successful publication. Both jobs
+announce normal completion. Renko thresholds, entry conditions, quantity/mode
+configuration, order pricing and same-order reconciliation are unchanged.
 
 For offline tests, make the `tamingnifty` source or installed package available:
 

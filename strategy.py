@@ -237,13 +237,9 @@ def build_signal(candles, day, now, session):
     if now.date() != day:
         raise ValueError("Signal date differs from current date")
     bars = chart_history(candles, day, now)
-    today = bars.loc[bars["datetime"].dt.date == day]
-    if today.empty:
-        raise ValueError("No completed candles for the current trading day")
-    latest = today.iloc[-1]
+    # Jobs report delayed OHLC; the delay must not stop chart evaluation.
+    latest = bars.iloc[-1]
     as_of = pd.Timestamp(latest["datetime"])
-    if as_of != now.floor("min") - pd.Timedelta(minutes=1):
-        raise ValueError("Latest completed Silver candle is stale")
     box = 0.1 if session == "morning" else 0.15
     bricks = chart(bars, box)
     last = bricks.iloc[-1]
@@ -259,9 +255,35 @@ def build_signal(candles, day, now, session):
     return values
 
 
+def ohlc_delay_message(candles, now):
+    now = pd.Timestamp(now)
+    rows = candles.copy()
+    completed = rows
+    if not rows.empty:
+        rows["datetime"] = pd.to_datetime(rows["datetime"])
+        rows = rows.sort_values("datetime")
+        completed = rows.loc[rows["datetime"] < now.floor("min")]
+    expected = now.floor("min") - pd.Timedelta(minutes=1)
+    if not completed.empty and completed.iloc[-1]["datetime"] == expected:
+        return None
+    latest = str(rows.iloc[-1]["datetime"]) if not rows.empty else "none"
+    last_completed = str(completed.iloc[-1]["datetime"]) if not completed.empty else "none"
+    message = (f"OHLC delayed | last observed {latest} | last completed {last_completed} | "
+               f"expected completed {expected}\n"
+               "Last 5 OHLC candles from the latest API response (an unfinished candle may be included):")
+    for row in rows.tail(5).to_dict("records"):
+        message += (f"\n{row['datetime']} | O {row['open']:.2f} | H {row['high']:.2f} | "
+                    f"L {row['low']:.2f} | C {row['close']:.2f}")
+    if rows.empty:
+        message += "\nNo OHLC candles received."
+    return message + "\nContinuing strategy evaluation with observed data."
+
+
 def session_gaps(candles, day, as_of, morning_open, evening_open):
     day = pd.Timestamp(day).date()
     end = pd.Timestamp(as_of)
+    if end.date() < day:
+        return []
     if end.date() != day:
         raise ValueError("Gap check date differs from signal date")
     observed = set(pd.to_datetime(candles["datetime"]))
@@ -308,7 +330,7 @@ def entry_decision(signal, now, session_open):
         return None
     candle = pd.Timestamp(signal["data_asof"])
     if candle.date() != now.date() or candle + pd.Timedelta(minutes=1) != now.floor("min"):
-        raise ValueError("Entry signal is not from the immediately preceding minute")
+        return None
     if pd.Timestamp(signal["brick_time"]) != candle or signal["side"] is None:
         return None
     if candle.time() <= time(9) or signal["candle_volume"] <= 0:
@@ -334,13 +356,13 @@ def exit_decision(trade, signal, now):
     if now.date() > entry.date() or now.time() >= cutoff:
         return dict(reason="session cutoff", profit_active=trade["profit_active"])
     if signal is None:
-        raise ValueError("Fresh completed candle required for position management")
+        raise ValueError("A completed candle is required for position management")
     if (str(signal["security_id"]) != str(trade["security_id"])
             or signal["session"] != trade["session"]):
         raise ValueError("Signal contract or session does not match open position")
     candle = pd.Timestamp(signal["data_asof"])
-    if candle.date() != now.date() or candle + pd.Timedelta(minutes=1) != now.floor("min"):
-        raise ValueError("Exit signal is not from the immediately preceding minute")
+    if candle >= now.floor("min"):
+        raise ValueError("Exit signal is future-dated or incomplete")
     if candle < entry.floor("min"):
         return dict(reason=None, profit_active=trade["profit_active"])
     active = ratchet_active(trade["side"], trade["entry_price"],

@@ -113,7 +113,7 @@ def main():
     last_error = None
     last_alert = now_ist()
     previous_gaps = None
-    notify(slack, f"Started {session}; publishing paper-forward-test signals")
+    notify(slack, f"Started {session}; publishing completed-candle signals; executor controls paper/live mode")
     try:
         while True:
             now = now_ist()
@@ -150,6 +150,11 @@ def main():
                     published_at = now_ist()
                     if published_at.date() != now.date():
                         raise ValueError("Date changed while fetching Silver candles")
+                    first_minute = now.hour == (9 if session == "morning" else 17) and now.minute == 0
+                    if not first_minute:
+                        message = strategy.ohlc_delay_message(candles, published_at)
+                        if message is not None:
+                            notify(slack, message)
                     doc = prepare_signal(candles, now.date(), published_at, session,
                                                    status, contract, position)
                     if publish(signals, doc):
@@ -159,21 +164,23 @@ def main():
                                           "Continuing with observed candles; signals and exits may differ.")
                         previous_gaps = gaps
                         print(f"Published {session} signal through {doc['data_asof']}", flush=True)
+                        if last_error is not None:
+                            notify(slack, f"Signal recovered | published completed candle {doc['data_asof']}")
+                            last_error = None
                     last_minute = minute
-                if last_error is not None:
-                    notify(slack, "Signal recovered")
-                    last_error = None
             except Exception as error:
                 message = utils.exception_detail(error)
                 print(message, flush=True)
                 # Every session's first minute has no completed candle yet (the
                 # first candle needs a full minute to close) -- this always
                 # resolves itself by the next minute, so don't alert on it.
-                if (not message.endswith("No completed candles for the current trading day")
+                first_minute = now.hour == (9 if session == "morning" else 17) and now.minute == 0
+                if (not (first_minute and message.endswith("No completed candles for the current trading day"))
                         and (message != last_error or now - last_alert >= timedelta(minutes=15))):
                     notify(slack, "ERROR: " + message)
                     last_error, last_alert = message, now
             time.sleep(5)
+        notify(slack, f"Finished {session}; signal publisher stopped")
     finally:
         client.close()
 

@@ -153,7 +153,7 @@ def orders_collection(user="test"):
 
 
 def prepared_policy():
-    return dict(deadline=None)
+    return dict(deadline=None, request=dict(price=99100))
 
 
 def submitted_order(order_id="OID1"):
@@ -447,8 +447,7 @@ class DecisionTests(unittest.TestCase):
     def test_fresh_entry_and_stale_signal(self):
         self.assertEqual(decisions.entry_decision(decision_signal(), "2026-11-13 10:01:10", True), "BUY")
         self.assertIsNone(decisions.entry_decision(decision_signal(), "2026-11-13 10:01:10", False))
-        with self.assertRaises(ValueError):
-            decisions.entry_decision(decision_signal(), "2026-11-13 10:02:00", True)
+        self.assertIsNone(decisions.entry_decision(decision_signal(), "2026-11-13 10:02:00", True))
 
     def test_no_opening_brick_and_session_boundary(self):
         doc = decision_signal()
@@ -546,8 +545,8 @@ class DecisionTests(unittest.TestCase):
         doc["security_id"] = "102"
         with self.assertRaises(ValueError):
             decisions.exit_decision(trade(), doc, "2026-11-13 10:01")
-        with self.assertRaises(ValueError):
-            decisions.exit_decision(trade(), decision_signal(), "2026-11-13 10:02")
+        self.assertEqual(decisions.exit_decision(trade(), decision_signal(), "2026-11-13 10:02"),
+                         decisions.exit_decision(trade(), decision_signal(), "2026-11-13 10:01"))
 
     def test_recover_activation_from_missed_minute(self):
         candles = pd.DataFrame([
@@ -798,6 +797,7 @@ class ExecutorTests(unittest.TestCase):
                 patch.object(executor.time, "sleep", side_effect=pace), \
                 patch.object(executor.dhan, "login_to_dhan"), \
                 patch.object(executor.dhan, "get_commodity_ltp", return_value=99150), \
+                patch.object(executor, "check_execution_hooks"), \
                 patch.object(executor.dhan, "prepare_order", return_value=prepared_policy()), \
                 patch.object(executor.dhan, "submit_prepared_order",
                              side_effect=[submitted_order("OID1"), submitted_order("OID2")]), \
@@ -980,9 +980,24 @@ class ExecutorTests(unittest.TestCase):
     def test_stale_signal_never_enters(self):
         self.now = datetime(2026, 11, 13, 10, 2, 20)
         with patch("strategy.session_status", return_value=dict(morning=True, evening=True)):
-            with self.assertRaises(ValueError):
-                self.cycle()
+            self.cycle()
         self.assertIsNone(paper_state.create_state(self.trades)["position"])
+
+    def test_delayed_signal_and_api_candles_do_not_prevent_a_matching_exit(self):
+        with patch("strategy.session_status", return_value=dict(morning=True, evening=True)):
+            self.cycle()
+        self.now = datetime(2026, 11, 13, 10, 3, 20)
+        self.doc.update(data_asof="2026-11-13 10:01:00", brick_time="2026-11-13 10:01:00",
+                        candle_close=99700, close=97000, color="red")
+        self.signals.replace_one({"_id": self.doc["_id"]}, self.doc)
+        with patch.object(strategy, "build_signal", return_value=self.doc), \
+                patch.object(self, "get_candles", return_value=pd.DataFrame(
+                    [dict(datetime="2026-11-13 10:01", close=99700)])) as fetch:
+            self.cycle()
+        fetch.assert_called_once()
+        closed = self.trades.find_one({"_id": "silver:2026-11-13:morning"})
+        self.assertEqual(closed["strategy_state"], "closed")
+        self.assertEqual(closed["exit_reason"], "brick1")
 
     def test_wait_briefly_for_publisher_without_alerting_on_normal_minute_rollover(self):
         self.now = datetime(2026, 11, 13, 10, 2, 5)
@@ -990,6 +1005,74 @@ class ExecutorTests(unittest.TestCase):
             self.cycle()
         self.assertIsNone(paper_state.create_state(self.trades)["position"])
         self.assertEqual(self.alerts, [])
+
+    def test_first_session_minute_waits_without_using_previous_signal(self):
+        for hour, session in ((9, "morning"), (17, "evening")):
+            self.now = datetime(2026, 11, 13, hour, 0, 30)
+            with self.subTest(session=session), \
+                    patch("strategy.session_status", return_value=dict(morning=True, evening=True)), \
+                    patch.object(executor, "checked_signal") as checked:
+                self.assertIsNone(executor.run_cycle(
+                    self.trades, self.signals, None, self.get_quote, self.get_candles,
+                    self.clock, self.alerts.append, 1, session=session))
+                checked.assert_not_called()
+        self.assertEqual(self.trades.docs, {})
+
+    def test_delayed_signal_is_returned_without_error_and_future_is_rejected(self):
+        for second in (14, 15, 30):
+            self.assertEqual(executor.checked_signal(
+                self.signals, "2026-11-13", "morning",
+                datetime(2026, 11, 13, 10, 2, second)), self.doc)
+        self.doc["data_asof"] = "2026-11-13 10:02:00"
+        self.signals.replace_one({"_id": self.doc["_id"]}, self.doc)
+        with self.assertRaisesRegex(ValueError, "future-dated"):
+            executor.checked_signal(
+                self.signals, "2026-11-13", "morning", datetime(2026, 11, 13, 10, 2, 5))
+
+    def test_executor_recovery_waits_for_actual_work_and_successful_mark(self):
+        environment = dict(CONNECTION_STRING="offline", user_name="test", slack_token="offline",
+                           DHAN_CLIENT_ID="offline", DHAN_PIN="offline", DHAN_TOTP="offline",
+                           SILVER_SESSION="morning", live_trading="false", quantity="1")
+        with patch("strategy.session_status", return_value=dict(morning=True, evening=True)):
+            self.cycle()
+        trade_collection = MagicMock()
+        trade_collection.with_options.return_value = self.trades
+        collections = dict(supertrend=self.signals, silver_surfer_test=trade_collection,
+                           orders_silver_surfer_test=orders_collection(), exchange_calendars=Collection())
+        database, client = MagicMock(), MagicMock()
+        database.__getitem__.side_effect = collections.__getitem__
+        client.__getitem__.return_value = database
+        steps = [ValueError("Silver signal is stale | observed old"), None, True, True]
+        step = 0
+        messages = []
+
+        def cycle(*args, **kwargs):
+            result = steps[step]
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def sleep(seconds):
+            nonlocal step
+            self.assertFalse(any("Executor recovered" in text for text in messages))
+            step += 1
+
+        with patch.dict(os.environ, environment, clear=True), \
+                patch.object(executor, "load_dotenv"), \
+                patch.object(executor, "find_dotenv", return_value=""), \
+                patch.object(executor, "MongoClient", return_value=client), \
+                patch.object(executor, "WebClient"), \
+                patch.object(executor, "notify", side_effect=lambda slack, text: messages.append(text)), \
+                patch.object(executor, "now_ist", side_effect=self.clock), \
+                patch.object(executor, "run_cycle", side_effect=cycle), \
+                patch.object(executor, "session_finished", side_effect=lambda *args: step == 3), \
+                patch.object(executor.time, "sleep", side_effect=sleep), \
+                patch.object(executor.dhan, "login_to_dhan"), \
+                patch.object(executor.dhan, "get_commodity_ltp",
+                             side_effect=[99000, ValueError("Mark unavailable"), 99000]):
+            executor.main()
+        self.assertEqual(sum("Executor recovered" in text for text in messages), 1)
+        self.assertEqual(sum(text.startswith("ERROR:") for text in messages), 2)
 
     def test_restart_warns_when_checks_and_candles_were_missed(self):
         with patch("strategy.session_status", return_value=dict(morning=True, evening=True)):
@@ -1065,6 +1148,10 @@ class LiveExecutorTests(unittest.TestCase):
         self.alerts = []
         self.now = datetime(2026, 11, 13, 10, 1, 2)
         self.conn = object()
+        clock_patch = patch.object(executor, "now_ist", side_effect=self.clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        executor.ORDER_NOTIFICATION_STATE.clear()
         self.doc = dict(signal(), _id="silver:morning", strategy_version=strategy.VERSION,
                         contract=contract(), expiry=contract()["expiry"], candle_close=99000,
                         close=99000, color="green", lower7=98000, lower10=97000,
@@ -1165,7 +1252,7 @@ class LiveExecutorTests(unittest.TestCase):
             cycle()
         trade = self.trades.find_one({"_id": "silver:2026-11-13:morning"})
         self.assertEqual(trade["strategy_state"], "pending")
-        self.assertTrue(any("submitting live order" in text for text in self.alerts))
+        self.assertEqual(self.alerts, [])
 
         entry_order = final_order("OID1", "101", "BUY", 2, 2, price=99100)
         with patch.object(executor.dhan, "prepare_order", return_value=prepared_policy()), \
@@ -1175,7 +1262,7 @@ class LiveExecutorTests(unittest.TestCase):
         trade = self.trades.find_one({"_id": "silver:2026-11-13:morning"})
         self.assertEqual(trade["strategy_state"], "active")
         self.assertEqual(trade["entry_price"], 99100)
-        self.assertTrue(any("(live)" in text for text in self.alerts))
+        self.assertTrue(any("broker fill" in text for text in self.alerts))
 
         self.now = datetime(2026, 11, 13, 10, 2, 2)
         self.doc.update(data_asof="2026-11-13 10:01:00", brick_time="2026-11-13 10:01:00",
@@ -1185,7 +1272,6 @@ class LiveExecutorTests(unittest.TestCase):
         trade = self.trades.find_one({"_id": "silver:2026-11-13:morning"})
         self.assertEqual(trade["strategy_state"], "closing")
         self.assertEqual(trade["exit_reason"], "brick1")
-        self.assertTrue(any("Exit requested" in text for text in self.alerts))
 
         exit_order = final_order("OID2", "101", "SELL", 2, 2, price=99400)
         with patch.object(executor.dhan, "prepare_order", return_value=prepared_policy()), \
@@ -1198,6 +1284,98 @@ class LiveExecutorTests(unittest.TestCase):
         self.assertEqual(trade["pnl"], 600)
         self.assertAlmostEqual(trade["net_pnl"], trade["pnl"] - trade["charges"]["total"], places=2)
         self.assertEqual(len(self.trades.docs), 1)
+
+    def test_order_timeline_is_batched_after_persistence_for_both_sides(self):
+        for side in ("BUY", "SELL"):
+            with self.subTest(side=side):
+                orders = orders_collection()
+                key = "silver:2026-11-13:morning:ENTRY"
+                reports = []
+
+                def prepare(*args, **kwargs):
+                    kwargs["on_event"]("Quote request got HTTP 429; retrying")
+                    self.assertEqual(reports, [])
+                    return prepared_policy()
+
+                def submit(*args):
+                    self.assertEqual(reports, [])
+                    return submitted_order()
+
+                def monitor(*args, **kwargs):
+                    kwargs["on_event"]("Broker status PENDING; no fill confirmed")
+                    self.assertEqual(reports, [])
+                    kwargs["on_alert"]("Still unfilled after two accepted repricing requests")
+                    self.assertEqual(len(reports), 1)
+                    kwargs["on_event"]("Broker-confirmed LIMIT changed; not a fill")
+                    return final_order("OID1", "101", side, 2, 2)
+
+                def report(text):
+                    if "execution update" in text:
+                        self.assertEqual(orders.find_one({"_id": key})["orderStatus"], "TRADED")
+                    reports.append(text)
+
+                with patch.object(executor.dhan, "prepare_order", side_effect=prepare), \
+                        patch.object(executor.dhan, "submit_prepared_order", side_effect=submit), \
+                        patch.object(executor.dhan, "wait_for_fill", side_effect=monitor):
+                    executor.execute_live_order(self.conn, orders, key, "101", "SILVERMIC",
+                                                side, 2, "ENTRY", self.now, report=report)
+                self.assertEqual(len(reports), 2)
+                self.assertIn("10:01:02 IST", reports[1])
+                self.assertIn("HTTP 429", reports[1])
+                self.assertIn("filled 2/2", reports[1])
+
+    def test_monitoring_retry_retains_warning_state_and_does_not_resubmit(self):
+        key = "silver:2026-11-13:morning:ENTRY"
+        states = []
+        reports = []
+
+        def monitor(*args, **kwargs):
+            state = kwargs["notification_state"]
+            states.append(state)
+            if not state["warned"]:
+                state.update(repricings=2, warned=True)
+                kwargs["on_alert"]("Still unfilled after two accepted repricing requests")
+                return final_order("OID1", "101", "SELL", 2, 0, status="PENDING")
+            return final_order("OID1", "101", "SELL", 2, 2)
+
+        with patch.object(executor.dhan, "prepare_order", return_value=prepared_policy()), \
+                patch.object(executor.dhan, "submit_prepared_order", return_value=submitted_order()) as submit, \
+                patch.object(executor.dhan, "wait_for_fill", side_effect=monitor):
+            with self.assertRaisesRegex(ValueError, "no duplicate order"):
+                executor.execute_live_order(self.conn, self.orders, key, "101", "SILVERMIC",
+                                            "SELL", 2, "ENTRY", self.now, report=reports.append)
+            executor.execute_live_order(self.conn, self.orders, key, "101", "SILVERMIC",
+                                        "SELL", 2, "ENTRY", self.now, report=reports.append)
+        self.assertIs(states[0], states[1])
+        submit.assert_called_once()
+        self.assertEqual(sum(text.startswith("ENTRY SELL") for text in reports), 1)
+        self.assertNotIn("OID1", executor.ORDER_NOTIFICATION_STATE)
+
+    def test_submission_failure_reports_uncertainty_and_keeps_intent(self):
+        key = "silver:2026-11-13:morning:ENTRY"
+        reports = []
+        with patch.object(executor.dhan, "prepare_order", return_value=prepared_policy()), \
+                patch.object(executor.dhan, "submit_prepared_order", side_effect=TimeoutError("Timed out")), \
+                self.assertRaises(TimeoutError):
+            executor.execute_live_order(self.conn, self.orders, key, "101", "SILVERMIC",
+                                        "SELL", 2, "ENTRY", self.now, report=reports.append)
+        self.assertEqual(self.orders.find_one({"_id": key})["orderStatus"], "SUBMITTING")
+        self.assertEqual(len(reports), 1)
+        self.assertIn("unconfirmed", reports[0])
+        self.assertNotIn("Broker result saved", reports[0])
+
+    def test_executor_notification_prefix_matches_mode(self):
+        for mode in ("true", "false"):
+            with patch.dict(os.environ, live_trading=mode), \
+                    patch.object(executor.utils, "notify") as send:
+                executor.notify(None, "Started")
+            expected = "live" if mode == "true" else "paper"
+            self.assertEqual(send.call_args.kwargs["message"], f"Silver Surfer {expected} | Started")
+
+    def test_live_startup_rejects_library_without_event_hooks(self):
+        with patch.object(executor.dhan, "prepare_order", new=lambda *args: None), \
+                self.assertRaisesRegex(RuntimeError, "2.4.7"):
+            executor.check_execution_hooks()
 
 
 def calendar_checks():
@@ -1375,7 +1553,7 @@ class PublisherTests(unittest.TestCase):
                          set(collections))
         client.close.assert_called_once_with()
 
-    def run_signal_main(self, times, build_signal_side_effect):
+    def run_signal_main(self, times, build_signal_side_effect, candles=None):
         environment = dict(CONNECTION_STRING="offline", user_name="test", slack_token="offline",
                            DHAN_CLIENT_ID="offline", DHAN_PIN="offline", DHAN_TOTP="offline",
                            SILVER_SESSION="morning")
@@ -1398,7 +1576,8 @@ class PublisherTests(unittest.TestCase):
                 patch.object(publisher.time, "sleep"), \
                 patch.object(publisher.dhan, "load_instruments"), \
                 patch.object(publisher.dhan, "login_to_dhan"), \
-                patch.object(publisher.dhan, "fetch_candles", return_value=pd.DataFrame()), \
+                patch.object(publisher.dhan, "fetch_candles",
+                             return_value=pd.DataFrame() if candles is None else candles), \
                 patch.object(strategy, "silver_contract", return_value=contract()), \
                 patch.object(strategy, "session_status", return_value=dict(morning=True, evening=True)), \
                 patch.object(strategy, "build_signal", side_effect=build_signal_side_effect), \
@@ -1428,6 +1607,48 @@ class PublisherTests(unittest.TestCase):
         messages = self.run_signal_main(times, [ValueError("boom"), signal])
         self.assertTrue(any(m.startswith("ERROR:") and m.endswith("boom") for m in messages))
 
+    def test_publisher_reports_snapshot_only_for_delayed_api_and_still_publishes(self):
+        bars = pd.DataFrame([
+            dict(datetime=stamp, open=100000, high=100010, low=99990, close=100005, volume=1)
+            for stamp in pd.date_range("2026-11-13 09:00", periods=7, freq="min")
+        ])
+        doc = dict(data_asof="2026-11-13 09:06:00", session="morning")
+        cutoff = datetime(2026, 11, 13, 16, 55)
+        for now, delayed in ((datetime(2026, 11, 13, 9, 10, 20), True),
+                             (datetime(2026, 11, 13, 9, 7, 20), False)):
+            with self.subTest(delayed=delayed):
+                messages = self.run_signal_main([now, now, now, cutoff], [doc], bars)
+                notices = [text for text in messages if text.startswith("OHLC delayed")]
+                self.assertEqual(len(notices), int(delayed))
+                self.assertFalse(any(text.startswith("ERROR:") for text in messages))
+                if delayed:
+                    self.assertEqual(sum(" | O " in line for line in notices[0].splitlines()), 5)
+        self.assertEqual(self.collection.find_one({"_id": "silver:morning"})["data_asof"],
+                         "2026-11-13 09:06:00")
+
+    def test_signal_recovery_requires_new_publication_not_an_idle_loop(self):
+        failed = datetime(2026, 11, 13, 9, 0, 30)
+        warm = datetime(2026, 11, 13, 9, 1, 5)
+        later = datetime(2026, 11, 13, 9, 2, 5)
+        cutoff = datetime(2026, 11, 13, 16, 55)
+        times = [failed, failed, failed, warm, warm, warm, later, later, cutoff]
+        first = dict(data_asof="2026-11-13 09:00:00", session="morning")
+        second = dict(data_asof="2026-11-13 09:01:00", session="morning")
+        with patch.object(publisher, "publish", side_effect=[False, True]):
+            messages = self.run_signal_main(times, [ValueError("boom"), first, second])
+        recovered = [text for text in messages if text.startswith("Signal recovered")]
+        self.assertEqual(recovered, ["Signal recovered | published completed candle 2026-11-13 09:01:00"])
+
+    def test_missing_first_candle_alerts_if_it_persists_beyond_first_minute(self):
+        failed = datetime(2026, 11, 13, 9, 1, 30)
+        warm = datetime(2026, 11, 13, 9, 2, 5)
+        cutoff = datetime(2026, 11, 13, 16, 55)
+        times = [failed, failed, failed, warm, warm, cutoff]
+        doc = dict(data_asof="2026-11-13 09:01:00", session="morning")
+        messages = self.run_signal_main(
+            times, [ValueError("No completed candles for the current trading day"), doc])
+        self.assertTrue(any(text.startswith("ERROR:") for text in messages))
+
 
 class SignalTests(unittest.TestCase):
     def test_calendar_aware_gap_detection(self):
@@ -1451,9 +1672,53 @@ class SignalTests(unittest.TestCase):
                                           "evening")
             self.assertEqual(result["side"], "BUY")
             self.assertEqual(chart.call_args.args[1], 0.15)
-            with self.assertRaises(ValueError):
-                signals.build_signal(bars, "2026-11-13", datetime(2026, 11, 13, 17, 2),
-                                     "evening")
+            delayed = signals.build_signal(bars, "2026-11-13", datetime(2026, 11, 13, 17, 2),
+                                           "evening")
+            self.assertEqual(delayed["data_asof"], "2026-11-13 17:00:00")
+            self.assertIsNone(signals.entry_decision(delayed, "2026-11-13 17:02", True))
+
+    def test_delayed_ohlc_snapshot_contains_exactly_last_five_api_rows(self):
+        bars = pd.DataFrame([
+            dict(datetime=stamp, open=100000 + i, high=100010 + i,
+                 low=99990 + i, close=100005 + i, volume=1)
+            for i, stamp in enumerate(pd.date_range("2026-11-13 10:00", periods=7, freq="min"))
+        ])
+        message = signals.ohlc_delay_message(bars.iloc[::-1], "2026-11-13 10:10:20")
+        self.assertIn("last observed 2026-11-13 10:06:00", message)
+        self.assertIn("expected completed 2026-11-13 10:09:00", message)
+        rows = [line for line in message.splitlines() if " | O " in line]
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0], "2026-11-13 10:02:00 | O 100002.00 | H 100012.00 | L 99992.00 | C 100007.00")
+        self.assertEqual(rows[-1], "2026-11-13 10:06:00 | O 100006.00 | H 100016.00 | L 99996.00 | C 100011.00")
+        self.assertIsNone(signals.ohlc_delay_message(bars, "2026-11-13 10:07:20"))
+
+    def test_delayed_snapshot_does_not_invent_missing_candles(self):
+        bars = pd.DataFrame([dict(datetime="2026-11-13 10:00", open=100000,
+                                  high=100010, low=99990, close=100005)])
+        message = signals.ohlc_delay_message(bars, "2026-11-13 10:03")
+        self.assertEqual(sum(" | O " in line for line in message.splitlines()), 1)
+        self.assertIn("No OHLC candles received", signals.ohlc_delay_message(
+            pd.DataFrame(), "2026-11-13 10:03"))
+
+    def test_delayed_ohlc_still_allows_a_matching_exit_condition(self):
+        doc = decision_signal()
+        doc.update(color="red", candle_close=100700)
+        result = decisions.exit_decision(trade(), doc, "2026-11-13 10:03:20")
+        self.assertEqual(result["reason"], "brick1")
+
+    def test_no_today_candle_uses_observed_history_without_replaying_entry(self):
+        stamp = pd.Timestamp("2026-11-12 17:00")
+        bars = pd.DataFrame([dict(datetime=stamp, open=100000, high=100010,
+                                  low=99990, close=100005, volume=1)])
+        brick = dict(brick_time=stamp, close=100005, color="green",
+                     upper40=100000, lower40=90000, upper10=100000, lower10=90000,
+                     upper7=100000, lower7=90000)
+        with patch.object(signals, "chart_history", return_value=bars), \
+                patch.object(signals, "chart", return_value=pd.DataFrame([brick])):
+            doc = signals.build_signal(bars, "2026-11-13", "2026-11-13 10:01", "morning")
+        self.assertEqual(doc["data_asof"], str(stamp))
+        self.assertIsNone(signals.entry_decision(doc, "2026-11-13 10:01", True))
+        self.assertEqual(signals.session_gaps(bars, "2026-11-13", doc["data_asof"], True, True), [])
 
     def test_gap_detection_covers_after_23_until_last_managed_candle(self):
         bars = pd.DataFrame({"datetime": pd.date_range("2026-11-13 17:00", "2026-11-13 23:09",

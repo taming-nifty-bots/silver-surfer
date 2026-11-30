@@ -6,6 +6,7 @@ import os
 import time
 import math
 import hashlib
+import inspect
 from datetime import datetime, time as clock_time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -25,6 +26,7 @@ import strategy
 # A live trade occupies the single-position slot from the moment its order is
 # submitted (pending) until its exit is confirmed (closing finishes to closed).
 ACTIVE_STATES = ("pending", "active", "closing")
+ORDER_NOTIFICATION_STATE = {}
 
 
 def now_ist():
@@ -33,7 +35,8 @@ def now_ist():
 
 def notify(slack, message):
     try:
-        utils.notify(message="Silver Surfer paper | " + message,
+        mode = "live" if os.environ.get("live_trading", "false").strip().lower() == "true" else "paper"
+        utils.notify(message=f"Silver Surfer {mode} | " + message,
                      slack_channel=os.environ.get("SLACK_CHANNEL", "silver-surfer"),
                      slack_client=slack)
     except Exception as error:
@@ -288,7 +291,43 @@ def live_order_key(trade_id_value, leg):
     return f"{trade_id_value}:{leg}"
 
 
-def execute_live_order(conn, orders, key, security_id, symbol, side, quantity, role, now):
+def phase(message):
+    text = now_ist().strftime("%H:%M:%S") + " IST | " + message
+    print(text, flush=True)
+    return text
+
+
+def exit_message(trade):
+    return (f"Exit {trade['_id']} | {trade['symbol']} | {trade['side']} Qty {trade['quantity']} | "
+            f"{'paper fill' if trade['simulated'] else 'broker fill'} at {trade['exit_price']} | "
+            f"reason {trade['exit_reason']} | estimated net Rs{trade['net_pnl']:.2f} | "
+            f"gross Rs{trade['pnl']:.2f} | charges Rs{trade['charges']['total']:.2f}")
+
+
+def execute_live_order(conn, orders, key, security_id, symbol, side, quantity, role, now, report=None):
+    history = []
+
+    def event(message):
+        history.append(phase(f"{role} {side} | {symbol} | " + message))
+
+    def immediate(message):
+        if report is not None:
+            report(f"{role} {side} | {symbol} | " + message)
+
+    try:
+        return _execute_live_order(conn, orders, key, security_id, symbol, side, quantity,
+                                   role, now, event, immediate)
+    except Exception as error:
+        event("Execution failed or unconfirmed; reconcile saved intent/order before retrying | "
+              + utils.exception_detail(error))
+        raise
+    finally:
+        if history and report is not None:
+            report(f"{role} execution update | {key}\n" + "\n".join(history))
+
+
+def _execute_live_order(conn, orders, key, security_id, symbol, side, quantity, role, now,
+                        event, immediate):
     """Submit (or recover) one real Dhan MCX order and chase it to a final state.
 
     Mirrors Nifty Interceptor's correlation-ID pattern: an order intent is saved
@@ -307,9 +346,11 @@ def execute_live_order(conn, orders, key, security_id, symbol, side, quantity, r
     existing = orders.find_one({"_id": key})
     if existing is None:
         correlation = hashlib.sha256(key.encode("utf-8")).hexdigest()[:30]
+        event(f"Requesting fresh depth / preparing LIMIT | Qty {quantity}; no order submitted yet")
         prepared = dhan.prepare_order(conn, security_id, side, quantity, "MCX_COMM", "MARGIN",
                                       correlation_id=correlation, best_price_first=True,
-                                      check_spread=False)
+                                      check_spread=False, on_event=event)
+        event(f"Fresh depth prepared | LIMIT Rs{prepared['request']['price']:.2f}; not a fill")
         intent = dict(_id=key, orderStatus="SUBMITTING", transactionType=side,
                       securityId=str(security_id), tradingSymbol=symbol, quantity=quantity,
                       simulated=False, strategy_version=strategy.VERSION,
@@ -321,17 +362,22 @@ def execute_live_order(conn, orders, key, security_id, symbol, side, quantity, r
         else:
             if not result.acknowledged:
                 raise RuntimeError("Order intent was not acknowledged; no order submitted")
+            event("Intent saved; submitting LIMIT now")
             # Never resubmit after an ambiguous response or a crash after sending.
             placed = dhan.submit_prepared_order(conn, prepared)
             if not placed.get("orderId"):
                 raise ValueError(f"Order response has no ID; reconcile intent {key} with Dhan")
             orders.update_one({"_id": key}, {"$set": placed})
+            event(f"Order submitted | ID {placed['orderId']}; fill not confirmed yet")
             existing = orders.find_one({"_id": key})
+    else:
+        event(f"Reconciling saved order | {key}; no replacement submission")
     if not existing or existing.get("simulated") is not False:
         raise ValueError(f"Unconfirmed order submission {key}; reconcile with Dhan before retrying")
     if not existing.get("orderId"):
         if not existing.get("correlationId"):
             raise ValueError(f"Legacy unconfirmed order {key}; reconcile with Dhan")
+        event("Looking up submission by saved correlation ID")
         recovered = dhan.order_by_correlation(conn, existing["correlationId"])
         orders.update_one({"_id": key}, {"$set": recovered})
         existing = orders.find_one({"_id": key})
@@ -340,19 +386,24 @@ def execute_live_order(conn, orders, key, security_id, symbol, side, quantity, r
     if existing.get("orderStatus") == "TRADED" and existing.get("fill_timestamp"):
         order = existing
     else:
+        event(f"Monitoring same order | ID {existing['orderId']}")
+        notice_state = ORDER_NOTIFICATION_STATE.setdefault(
+            str(existing["orderId"]), dict(repricings=0, warned=False))
         order = dhan.wait_for_fill(
-            conn, existing["orderId"], slack_channel=os.environ.get("SLACK_CHANNEL", "silver-surfer"),
+            conn, existing["orderId"],
             prepared=existing["prepared"],
             audit_collection=orders.database[orders.name.replace("orders_", "order_quotes_", 1)],
-            audit_id=key)
+            audit_id=key, on_event=event, on_alert=immediate, notification_state=notice_state)
         if str(order.get("orderId")) != str(existing["orderId"]):
             raise ValueError(f"Broker returned a different order for {existing['orderId']}; reconcile with Dhan")
         if order.get("filledQty", 0) < existing.get("filledQty", 0):
             raise ValueError(f"Order {existing['orderId']} filled quantity decreased; reconcile with Dhan")
         if order.get("filledQty", 0) > 0:
-            order["fill_timestamp"] = str(now)
+            order["fill_timestamp"] = str(now_ist())
         orders.update_one({"_id": key}, {"$set": order})
         order = orders.find_one({"_id": key})
+        if order["orderStatus"] in dhan.FINAL_ORDER_STATUSES:
+            ORDER_NOTIFICATION_STATE.pop(str(existing["orderId"]), None)
     if (str(order.get("securityId")) != str(security_id)
             or order.get("transactionType") != side or order.get("quantity") != quantity):
         raise ValueError(f"Order {order['orderId']} contract/side/quantity mismatch; reconcile with Dhan")
@@ -360,6 +411,9 @@ def execute_live_order(conn, orders, key, security_id, symbol, side, quantity, r
     if (not isinstance(filled, int) or not 0 <= filled <= quantity
             or (order.get("orderStatus") == "TRADED" and filled != quantity)):
         raise ValueError(f"Order {order['orderId']} has inconsistent fills; reconcile with Dhan")
+    event(f"Broker result saved | ID {order['orderId']} | {order['orderStatus']} | "
+          f"filled {filled}/{quantity}"
+          + (f" at Rs{valid_price(order['averageTradedPrice']):.2f}" if filled else ""))
     if role == "ENTRY" and order.get("orderStatus") in dhan.FINAL_ORDER_STATUSES:
         if order.get("filledQty", 0) > 0:
             valid_price(order["averageTradedPrice"])
@@ -412,10 +466,10 @@ def claim_live_entry(trades, state, signal, contract, quantity, now):
     return trade
 
 
-def confirm_live_entry(conn, trades, orders, trade, now):
+def confirm_live_entry(conn, trades, orders, trade, now, report=None):
     key = live_order_key(trade["_id"], "ENTRY")
     order = execute_live_order(conn, orders, key, trade["security_id"], trade["symbol"],
-                               trade["side"], trade["quantity"], "ENTRY", now)
+                               trade["side"], trade["quantity"], "ENTRY", now, report=report)
     filled = order["filledQty"]
     if filled == 0:
         trades.update_one(
@@ -466,11 +520,11 @@ def begin_live_exit(trades, state, reason, now):
     return trades.find_one({"_id": position["_id"]})
 
 
-def confirm_live_exit(conn, trades, orders, trade, now):
+def confirm_live_exit(conn, trades, orders, trade, now, report=None):
     side = "SELL" if trade["side"] == "BUY" else "BUY"
     key = live_order_key(trade["_id"], "EXIT")
     order = execute_live_order(conn, orders, key, trade["security_id"], trade["symbol"],
-                               side, trade["quantity"], "EXIT", now)
+                               side, trade["quantity"], "EXIT", now, report=report)
     price = valid_price(order["averageTradedPrice"])
     filled_at = order.get("fill_timestamp", order.get("createTime"))
     if filled_at is None:
@@ -501,11 +555,13 @@ def checked_signal(signals, day, session, now):
         if now.second < 15:
             return None
         raise ValueError("Missing or incompatible Silver signal")
-    candle = pd.Timestamp(doc["data_asof"])
-    if candle + pd.Timedelta(minutes=1) != pd.Timestamp(now).floor("min"):
-        if now.second < 15:
-            return None
-        raise ValueError("Silver signal is stale or future-dated")
+    candle = valid_time(doc["data_asof"])
+    expected = valid_time(now).floor("min") - pd.Timedelta(minutes=1)
+    if candle > expected:
+        raise ValueError(f"Silver signal is future-dated | session {session} | "
+                         f"expected {expected} | observed {candle} | published {doc.get('updated_at')}")
+    if doc.get("session") != session:
+        raise ValueError("Silver signal has the wrong session")
     return doc
 
 
@@ -528,6 +584,7 @@ def session_finished(state, session, now):
 
 def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, alert, quantity,
               session=None, started_at=None, simulated=True, orders=None, conn_source=None):
+    """Return True after a completed signal/order check; None when waiting."""
     if not simulated and (orders is None or conn_source is None):
         raise ValueError("Live execution requires an orders collection and a connection source")
     state = create_state(trades)
@@ -547,19 +604,19 @@ def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, a
                 raise RuntimeError("Paper trading must not leave a pending/closing position")
             conn = conn_source()
             if position["strategy_state"] == "pending":
-                confirmed = confirm_live_entry(conn, trades, orders, position, now)
+                confirmed = confirm_live_entry(conn, trades, orders, position, now, report=alert)
                 if confirmed is None:
                     alert(f"Entry {position['_id']} did not fill; session slot consumed")
-                    return
+                    return True
                 alert(f"Entry {confirmed['_id']} {confirmed['side']} Qty {confirmed['quantity']} "
-                      f"at {confirmed['entry_price']} (live)")
+                      f"| {confirmed['symbol']} | broker fill at {confirmed['entry_price']}")
                 if confirmed["strategy_state"] != "closing":
-                    return
+                    return True
                 position = confirmed
                 alert(f"Partial live fill; flattening {position['_id']} to quantity {position['quantity']}")
-            closed = confirm_live_exit(conn, trades, orders, position, now)
-            alert(f"Exit {closed['_id']} at {closed['exit_price']}; estimated net {closed['net_pnl']}")
-            return
+            closed = confirm_live_exit(conn, trades, orders, position, now, report=alert)
+            alert(exit_message(closed))
+            return True
         cutoff = strategy.exit_decision(dict(position, profit_active=False), None, now) if (
             now.date() > pd.Timestamp(position["entry_timestamp"]).date()
             or now.time() >= (datetime.strptime("16:55", "%H:%M").time()
@@ -569,14 +626,15 @@ def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, a
             if simulated:
                 quote, started, received = quote_source(position["security_id"])
                 trade = close_position(trades, state, cutoff["reason"], quote, started, received)
-                alert(f"Forced exit {trade['_id']} at {trade['exit_price']}; "
-                      f"estimated net {trade['net_pnl']}")
+                alert(exit_message(trade))
                 if trade["exit_quote"]["insufficient_best_size"]:
                     alert("Best-level size was insufficient; full paper exit is optimistic")
             else:
                 begin_live_exit(trades, state, cutoff["reason"], now)
-                alert(f"Forced exit requested for {position['_id']}; submitting live order")
-            return
+                phase(f"Forced exit reserved for {position['_id']} | reason {cutoff['reason']}; "
+                      "order will be processed next cycle")
+                return
+            return True
         candles = None
         try:
             doc = checked_signal(signals, str(now.date()), position["session"], now)
@@ -587,10 +645,16 @@ def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, a
             doc["security_id"] = position["security_id"]
         if doc is None:
             return
+        if pd.Timestamp(doc["data_asof"]) < pd.Timestamp(now).floor("min") - pd.Timedelta(minutes=1):
+            phase(f"Signal last observed OHLC {doc['data_asof']}; refreshing from the candle API")
+            if candles is None:
+                candles = candles_source(position)
+            doc = strategy.build_signal(candles, now.date(), now, position["session"])
+            doc["security_id"] = position["security_id"]
         checked = pd.Timestamp(position["last_checked_asof"])
         asof = pd.Timestamp(doc["data_asof"])
         if asof <= checked:
-            return
+            return True
         if candles is None:
             candles = candles_source(position)
         current = clock()
@@ -621,15 +685,16 @@ def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, a
             if simulated:
                 quote, started, received = quote_source(position["security_id"])
                 trade = close_position(trades, state, result["reason"], quote, started, received)
-                alert(f"Exit {trade['_id']} at {trade['exit_price']}; estimated net {trade['net_pnl']}")
+                alert(exit_message(trade))
                 if trade["exit_quote"]["insufficient_best_size"]:
                     alert("Best-level size was insufficient; full paper exit is optimistic")
             else:
                 begin_live_exit(trades, state, result["reason"], now)
-                alert(f"Exit requested for {position['_id']}; submitting live order")
+                phase(f"Exit reserved for {position['_id']} | reason {result['reason']}; "
+                      "order will be processed next cycle")
         else:
             checkpoint_signal(trades, state, asof)
-        return
+        return True
 
     status = strategy.session_status(calendars, now.date())
     session = session or ("morning" if now.hour < 17 else "evening")
@@ -641,6 +706,9 @@ def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, a
         return
     if session == "evening" and now.time() > strategy.EVENING_LAST_ENTRY:
         return
+    # The first session candle cannot be used until it closes a minute later.
+    if now.hour == (9 if session == "morning" else 17) and now.minute == 0:
+        return
     if state["slot_day"] == str(now.date()) and state[session + "_used"]:
         return
     doc = checked_signal(signals, str(now.date()), session, now)
@@ -648,19 +716,29 @@ def run_cycle(trades, signals, calendars, quote_source, candles_source, clock, a
         return
     side = strategy.entry_decision(doc, now, status[session])
     if side is None:
-        return
+        return True
     validate_quantity(quantity, doc["contract"]["lot_size"])
     if simulated:
         quote, started, received = quote_source(doc["security_id"])
         position = open_position(trades, state, doc, doc["contract"], quantity,
                                              quote, started, received)
         alert(f"Entry {position['_id']} {side} Qty {position['quantity']} at {position['entry_price']}; "
-              f"spread {position['entry_quote']['spread']}")
+              f"{position['symbol']} | paper fill | spread {position['entry_quote']['spread']}")
         if position["entry_quote"]["insufficient_best_size"]:
             alert("Best-level size was insufficient; full paper fill is optimistic")
     else:
         trade = claim_live_entry(trades, state, doc, doc["contract"], quantity, now)
-        alert(f"Entry claimed {trade['_id']} {side} Qty {trade['quantity']}; submitting live order")
+        phase(f"Entry reserved {trade['_id']} {side} Qty {trade['quantity']}; "
+              "no order submitted yet")
+    return True
+
+
+def check_execution_hooks():
+    if (not hasattr(dhan, "execution_event")
+            or "on_event" not in inspect.signature(dhan.prepare_order).parameters
+            or "on_alert" not in inspect.signature(dhan.wait_for_fill).parameters
+            or "notification_state" not in inspect.signature(dhan.wait_for_fill).parameters):
+        raise RuntimeError("Live order timelines and 429 events require tamingnifty 2.4.7; rebuild first")
 
 
 def main():
@@ -673,8 +751,8 @@ def main():
     if mode not in ("true", "false"):
         raise ValueError("live_trading must be true or false")
     simulated = mode == "false"
-    if not simulated and not hasattr(dhan, "prepare_order"):
-        raise RuntimeError("Live execution requires tamingnifty's depth-order API")
+    if not simulated:
+        check_execution_hooks()
     session = os.environ.get("SILVER_SESSION", "").strip().lower()
     if session not in ("morning", "evening"):
         raise ValueError("SILVER_SESSION must be morning or evening")
@@ -703,7 +781,11 @@ def main():
         now = now_ist()
         start = pd.Timestamp(position["entry_timestamp"]).to_pydatetime().replace(
             hour=0, minute=0, second=0, microsecond=0) - timedelta(days=21)
-        return dhan.fetch_candles(conn, position["security_id"], "MCX_COMM", "FUTCOM", start, now)
+        candles = dhan.fetch_candles(conn, position["security_id"], "MCX_COMM", "FUTCOM", start, now)
+        message = strategy.ohlc_delay_message(candles, now_ist())
+        if message is not None:
+            alert(message)
+        return candles
 
     def mark_source(security_id):
         conn = dhan.login_to_dhan(slack_channel=os.environ.get("SLACK_CHANNEL", "silver-surfer"))
@@ -713,7 +795,16 @@ def main():
     def conn_source():
         return dhan.login_to_dhan(slack_channel=os.environ.get("SLACK_CHANNEL", "silver-surfer"))
 
+    last_ohlc_notice = None
+
     def alert(message):
+        nonlocal last_ohlc_notice
+        if message.startswith("OHLC delayed"):
+            minute = now_ist().replace(second=0, microsecond=0)
+            if last_ohlc_notice == minute:
+                print(message, flush=True)
+                return
+            last_ohlc_notice = minute
         notify(slack, message)
 
     started_at = now_ist()
@@ -727,6 +818,7 @@ def main():
                + ("; live orders disabled" if simulated else "; LIVE ORDERS ENABLED"))
         while True:
             now = now_ist()
+            state = None
             try:
                 state = create_state(trades)
                 if (session == "evening" and now.time() >= clock_time(17) and state is not None
@@ -734,28 +826,33 @@ def main():
                         and state["position"]["session"] == "morning" and not waiting_alert):
                     alert("Earlier morning position remains open; waiting one minute before recovery.")
                     waiting_alert = True
-                run_cycle(trades, signals, calendars, quote_source, candles_source, now_ist, alert, quantity,
-                          session=session, started_at=started_at, simulated=simulated,
-                          orders=orders, conn_source=conn_source)
-                if last_error is not None:
-                    alert("Executor recovered")
-                    last_error = None
+                completed = run_cycle(
+                    trades, signals, calendars, quote_source, candles_source, now_ist, alert, quantity,
+                    session=session, started_at=started_at, simulated=simulated,
+                    orders=orders, conn_source=conn_source)
                 state = create_state(trades)
                 if (state["position"] is not None
                         and state["position"]["strategy_state"] == "active"):
                     price, marked_at = mark_source(state["position"]["security_id"])
                     mark_position(trades, state["position"], price, marked_at)
+                if last_error is not None and completed:
+                    alert("Executor recovered | signal/order check and required P&L mark completed; "
+                          "later publication delays can still recur")
+                    last_error = None
                 if session_finished(state, session, now_ist()):
+                    alert(f"Finished {session}; executor stopped")
                     break
                 if (state["position"] is None
                         and not strategy.session_status(calendars, now.date())[session]):
+                    alert(f"MCX {session} session closed; executor stopped")
                     break
             except Exception as error:
                 message = utils.exception_detail(error)
                 print(message, flush=True)
-                if message != last_error or now - last_alert >= timedelta(minutes=15):
+                error_key = message.split(" | ", 1)[0]
+                if error_key != last_error or now - last_alert >= timedelta(minutes=15):
                     alert("ERROR: " + message)
-                    last_error, last_alert = message, now
+                    last_error, last_alert = error_key, now
             delay = 5
             if (not simulated and state is not None and state["position"] is not None
                     and state["position"]["strategy_state"] in ("pending", "closing")):
