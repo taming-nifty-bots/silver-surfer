@@ -809,6 +809,9 @@ def main():
     waiting_alert = False
     last_error = None
     last_alert = now_ist()
+    heartbeat = last_alert
+    last_check = "none yet"
+    latest_state = f"{session} | Waiting for first signal/order check"
     try:
         initialize_store(trades)
         mode_text = "paper" if simulated else "live"
@@ -837,7 +840,18 @@ def main():
                     alert("Executor recovered | signal/order check and required P&L mark completed; "
                           "later publication delays can still recur")
                     last_error = None
-                if session_finished(state, session, now_ist()):
+                checked_at = now_ist()
+                if completed:
+                    last_check = str(checked_at)
+                latest_state = f"{session} | Last completed signal/order check {last_check}"
+                position = state["position"]
+                if position is None:
+                    latest_state += " | Flat; waiting for an eligible entry"
+                else:
+                    latest_state += (f" | {position['strategy_state']} {position['side']}"
+                                     f" | Security {position['security_id']}"
+                                     f" | Qty {position['quantity']}")
+                if session_finished(state, session, checked_at):
                     alert(f"Finished {session}; executor stopped")
                     break
                 if (state["position"] is None
@@ -851,6 +865,12 @@ def main():
                 if error_key != last_error or now - last_alert >= timedelta(minutes=15):
                     alert("ERROR: " + message)
                     last_error, last_alert = error_key, now
+            if now - heartbeat >= timedelta(hours=1):
+                message = latest_state
+                if last_error is not None:
+                    message = "ERROR: " + last_error + " | Last observed state: " + message
+                alert("Hourly status | " + message)
+                heartbeat = now
             delay = 5
             if (not simulated and state is not None and state["position"] is not None
                     and state["position"]["strategy_state"] in ("pending", "closing")):

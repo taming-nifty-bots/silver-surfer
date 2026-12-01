@@ -112,6 +112,8 @@ def main():
     last_minute = None
     last_error = None
     last_alert = now_ist()
+    heartbeat = last_alert
+    latest_state = f"{session} | Waiting for first completed-candle publication"
     previous_gaps = None
     notify(slack, f"Started {session}; publishing completed-candle signals; executor controls paper/live mode")
     try:
@@ -164,6 +166,10 @@ def main():
                                           "Continuing with observed candles; signals and exits may differ.")
                         previous_gaps = gaps
                         print(f"Published {session} signal through {doc['data_asof']}", flush=True)
+                        latest_state = (f"{session} | Last published completed candle {doc['data_asof']}"
+                                        f" | Published at {doc['updated_at']}"
+                                        f" | Security {contract['security_id']}"
+                                        f" | Expiry {contract['expiry']}")
                         if last_error is not None:
                             notify(slack, f"Signal recovered | published completed candle {doc['data_asof']}")
                             last_error = None
@@ -179,6 +185,12 @@ def main():
                         and (message != last_error or now - last_alert >= timedelta(minutes=15))):
                     notify(slack, "ERROR: " + message)
                     last_error, last_alert = message, now
+            if now - heartbeat >= timedelta(hours=1):
+                message = latest_state
+                if last_error is not None:
+                    message = "ERROR: " + last_error + " | Last observed state: " + message
+                notify(slack, "Hourly status | " + message)
+                heartbeat = now
             time.sleep(5)
         notify(slack, f"Finished {session}; signal publisher stopped")
     finally:

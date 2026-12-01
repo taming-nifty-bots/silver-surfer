@@ -1053,6 +1053,76 @@ class ExecutorTests(unittest.TestCase):
             executor.checked_signal(
                 self.signals, "2026-11-13", "morning", datetime(2026, 11, 13, 10, 2, 5))
 
+    def test_executor_hourly_heartbeat_covers_idle_position_and_error_without_writes(self):
+        environment = dict(CONNECTION_STRING="offline", user_name="test", slack_token="offline",
+                           DHAN_CLIENT_ID="offline", DHAN_PIN="offline", DHAN_TOTP="offline",
+                           SILVER_SESSION="morning", live_trading="false", quantity="1")
+        start = datetime(2026, 11, 13, 9, 1)
+        for case in ("waiting", "flat", "position", "error"):
+            with self.subTest(case=case):
+                trades = Collection()
+                if case == "position":
+                    with patch("strategy.session_status", return_value=dict(morning=True, evening=True)):
+                        self.cycle()
+                    trades = self.trades
+                before = deepcopy(trades.docs)
+                trade_collection = MagicMock()
+                trade_collection.with_options.return_value = trades
+                collections = dict(supertrend=self.signals, silver_surfer_test=trade_collection,
+                                   orders_silver_surfer_test=orders_collection(),
+                                   exchange_calendars=Collection())
+                database, client = MagicMock(), MagicMock()
+                database.__getitem__.side_effect = collections.__getitem__
+                client.__getitem__.return_value = database
+                step = 0
+                offsets = (0, 3599, 3600, 3605, 3606)
+                messages = []
+                def clock():
+                    return start + timedelta(seconds=offsets[step])
+                def sleep(seconds):
+                    nonlocal step
+                    if step < 2:
+                        self.assertFalse(any(text.startswith("Hourly status") for text in messages))
+                    step += 1
+                def cycle(*args, **kwargs):
+                    if step == 4:
+                        return True
+                    if case == "error":
+                        raise ValueError("Check unavailable")
+                    return None if case == "waiting" else True
+                with patch.dict(os.environ, environment, clear=True), \
+                        patch.object(executor, "load_dotenv"), \
+                        patch.object(executor, "find_dotenv", return_value=""), \
+                        patch.object(executor, "MongoClient", return_value=client), \
+                        patch.object(executor, "WebClient"), \
+                        patch.object(executor, "notify",
+                                     side_effect=lambda slack, text: messages.append(text)), \
+                        patch.object(executor, "now_ist", side_effect=clock), \
+                        patch.object(executor, "run_cycle", side_effect=cycle), \
+                        patch.object(executor, "session_finished", side_effect=lambda *args: step == 4), \
+                        patch.object(strategy, "session_status",
+                                     return_value=dict(morning=True, evening=True)), \
+                        patch.object(executor.time, "sleep", side_effect=sleep), \
+                        patch.object(executor.dhan, "login_to_dhan"), \
+                        patch.object(executor.dhan, "get_commodity_ltp", return_value=99000), \
+                        patch.object(executor, "mark_position"):
+                    executor.main()
+                heartbeats = [text for text in messages if text.startswith("Hourly status")]
+                self.assertEqual(len(heartbeats), 1)
+                if case == "waiting":
+                    self.assertIn("none yet", heartbeats[0])
+                elif case == "flat":
+                    self.assertIn("Flat", heartbeats[0])
+                    self.assertIn("10:01:00", heartbeats[0])
+                elif case == "position":
+                    self.assertIn("active BUY", heartbeats[0])
+                    self.assertIn("Security 101 | Qty 1", heartbeats[0])
+                else:
+                    self.assertIn("ERROR:", heartbeats[0])
+                    self.assertIn("Check unavailable", heartbeats[0])
+                self.assertEqual(trades.docs, before)
+                client.close.assert_called_once_with()
+
     def test_executor_recovery_waits_for_actual_work_and_successful_mark(self):
         environment = dict(CONNECTION_STRING="offline", user_name="test", slack_token="offline",
                            DHAN_CLIENT_ID="offline", DHAN_PIN="offline", DHAN_TOTP="offline",
@@ -1630,6 +1700,45 @@ class PublisherTests(unittest.TestCase):
         signal = dict(data_asof="2026-11-13 09:01:00", session="morning")
         messages = self.run_signal_main(times, [ValueError("boom"), signal])
         self.assertTrue(any(m.startswith("ERROR:") and m.endswith("boom") for m in messages))
+
+    def test_signal_heartbeat_is_hourly_and_reports_latest_successful_publication(self):
+        start = datetime(2026, 11, 13, 9, 1)
+        before = start + timedelta(seconds=3599)
+        due = start + timedelta(hours=1)
+        after = due + timedelta(seconds=5)
+        cutoff = datetime(2026, 11, 13, 16, 55)
+        docs = [dict(data_asof=stamp, session="morning")
+                for stamp in ("2026-11-13 09:00:00", "2026-11-13 09:59:00", "2026-11-13 10:00:00")]
+        messages = self.run_signal_main(
+            [start, start, start, before, before, due, due, after, cutoff], docs)
+        heartbeats = [text for text in messages if text.startswith("Hourly status")]
+        self.assertEqual(len(heartbeats), 1)
+        self.assertIn("completed candle 2026-11-13 10:00:00", heartbeats[0])
+        self.assertIn("Published at 2026-11-13 10:01:00", heartbeats[0])
+        self.assertIn("Security 101", heartbeats[0])
+        self.assertFalse("ERROR:" in heartbeats[0])
+        self.assertEqual(set(self.collection.docs), {"silver:contract", "silver:morning"})
+
+    def test_signal_error_heartbeat_does_not_claim_a_new_success(self):
+        start = datetime(2026, 11, 13, 9, 1)
+        due = start + timedelta(hours=1)
+        after = due + timedelta(seconds=5)
+        cutoff = datetime(2026, 11, 13, 16, 55)
+        doc = dict(data_asof="2026-11-13 09:00:00", session="morning")
+        for initial in (doc, ValueError("No publication yet")):
+            with self.subTest(published=isinstance(initial, dict)):
+                self.collection = Collection()
+                messages = self.run_signal_main(
+                    [start, start, start, due, due, after, after, cutoff],
+                    [initial, ValueError("Candles unavailable"), ValueError("Candles unavailable")])
+                heartbeats = [text for text in messages if text.startswith("Hourly status")]
+                self.assertEqual(len(heartbeats), 1)
+                self.assertIn("ERROR:", heartbeats[0])
+                self.assertIn("Candles unavailable", heartbeats[0])
+                if isinstance(initial, dict):
+                    self.assertIn("completed candle 2026-11-13 09:00:00", heartbeats[0])
+                else:
+                    self.assertIn("Waiting for first completed-candle publication", heartbeats[0])
 
     def test_publisher_reports_snapshot_only_for_delayed_api_and_still_publishes(self):
         bars = pd.DataFrame([

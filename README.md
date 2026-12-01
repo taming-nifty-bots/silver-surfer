@@ -138,6 +138,18 @@ the shared monitor warns once when still unfilled/partial after two accepted
 repricings, retaining its process-local warning state across retry cycles.
 No notification counters are stored in Mongo.
 
+Both running signal and executor jobs send an `Hourly status` heartbeat,
+once per hour from process startup, including quiet periods without trades.
+Signal status reports the last successful completed-candle publication,
+publication time and contract. Executor status reports the last completed
+signal/order check and its last observed flat/position state. An unresolved
+error is shown as `ERROR` alongside the last observed state, not as healthy.
+Startup/waiting status is explicit until work completes. These heartbeats
+reuse loop observations; they add no broker requests or database fields.
+They do not certify fresh market data or detect a hung/killed worker
+independently; a blocked loop cannot send its heartbeat. Session-completed
+jobs stop normally and do not continue sending hourly messages.
+
 Fill alerts distinguish paper versus broker fills and include contract,
 side and quantity. Exit summaries include reason, estimated net P&L, gross
 P&L and itemized-charge total; fees are not contract-note verified. Both jobs
