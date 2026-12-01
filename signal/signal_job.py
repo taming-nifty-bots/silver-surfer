@@ -134,7 +134,7 @@ def main():
                 if active and status[session] and minute != last_minute:
                     lock = signals.find_one({"_id": "silver:contract"})
                     if lock is None or lock.get("day") != str(now.date()):
-                        candidate = strategy.silver_contract(dhan.load_instruments(), calendars, now.date())
+                        candidate = strategy.silver_contract(dhan.load_instruments(), now.date())
                     else:
                         candidate = lock["contract"]
                     contract = lock_contract(signals, now.date(), candidate)

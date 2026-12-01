@@ -1416,24 +1416,23 @@ def calendar_checks():
     assert market.session_status(calendars, date(2026, 12, 25)) == dict(morning=False, evening=False, special=False)
     assert market.session_status(calendars, date(2026, 11, 8)) == dict(morning=False, evening=False, special=True)
     assert market.session_status(calendars, date(2026, 11, 7)) == dict(morning=False, evening=False, special=False)
-    assert market.trading_days_before_expiry(calendars, date(2026, 11, 19), date(2026, 11, 30)) == 7
-    assert market.trading_days_before_expiry(calendars, date(2026, 11, 18), date(2026, 11, 30)) == 8
     master = pd.DataFrame([
         dict(EXCH_ID="MCX", SEGMENT="M", INSTRUMENT="FUTCOM", UNDERLYING_SYMBOL="SILVERMIC",
              SM_EXPIRY_DATE="2026-11-30", SECURITY_ID=1, DISPLAY_NAME="NOV", LOT_SIZE=1, TICK_SIZE=100),
         dict(EXCH_ID="MCX", SEGMENT="M", INSTRUMENT="FUTCOM", UNDERLYING_SYMBOL="SILVERMIC",
              SM_EXPIRY_DATE="2027-02-26", SECURITY_ID=2, DISPLAY_NAME="FEB", LOT_SIZE=1, TICK_SIZE=100),
     ])
-    assert market.silver_contract(master, calendars, date(2026, 11, 18))["security_id"] == "1"
-    assert market.silver_contract(master, calendars, date(2026, 11, 19))["security_id"] == "2"
-    assert market.silver_contract(master, calendars, date(2026, 11, 19))["tick_size"] == 1
+    assert market.silver_contract(master, date(2026, 11, 22))["security_id"] == "1"
+    assert market.silver_contract(master, date(2026, 11, 23))["security_id"] == "2"
+    assert market.silver_contract(master, date(2026, 11, 23))["tick_size"] == 1
+    assert market.silver_contract(master, date(2026, 12, 1))["security_id"] == "2"
     try:
         market.session_status(calendars, date(2027, 1, 1))
     except ValueError:
         pass
     else:
         raise AssertionError("Missing calendar must not be treated as open")
-    print("MCX session and seven-trading-day rollover checks passed")
+    print("MCX session and seven-calendar-day expiry exclusion checks passed")
 
 
 class PaperTests(unittest.TestCase):
@@ -1902,6 +1901,18 @@ def compare_evening():
 class CalendarAndStrategyTests(unittest.TestCase):
     def test_calendar_and_contract_selection(self):
         calendar_checks()
+
+    def test_contract_selection_skips_all_expiries_within_seven_calendar_days(self):
+        master = pd.DataFrame([
+            dict(EXCH_ID="MCX", SEGMENT="M", INSTRUMENT="FUTCOM", UNDERLYING_SYMBOL="SILVERMIC",
+                 SM_EXPIRY_DATE=expiry, SECURITY_ID=security_id, DISPLAY_NAME=expiry,
+                 LOT_SIZE=1, TICK_SIZE=100)
+            for security_id, expiry in enumerate(
+                ("2026-12-01", "2026-12-02", "2026-12-08", "2026-12-09", "2027-02-26"), 1)
+        ])
+        self.assertEqual(market.silver_contract(master, date(2026, 12, 1))["expiry"], "2026-12-09")
+        with self.assertRaisesRegex(ValueError, "beyond seven calendar days"):
+            market.silver_contract(master.iloc[:3], date(2026, 12, 1))
 
     def test_strategy_boundaries(self):
         basic_checks()

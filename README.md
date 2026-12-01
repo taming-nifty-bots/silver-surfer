@@ -90,11 +90,13 @@ Paper BUYs use the best ask and SELLs the best bid, with no spread filter.
 Insufficient best-level size is recorded and alerted, but the full paper fill
 is optimistic. Request duration is checked; the REST response does not establish
 an independent exchange order-book timestamp.
-The `MCX:YYYY` calendar is used to choose the Silver Micro contract. The
-rollover implementation counts trading dates from the current
-date through the day before expiry, including a date with only an evening or
-special session. It selects the next contract at seven or fewer such dates.
-Daily contract locks and open-position contract checks are implemented.
+The Silver Micro contract is the nearest listed expiry strictly more than
+seven calendar days after today's IST date (`expiry > today + 7 days`).
+Expiry selection does not use holiday calendars or count future trading days.
+The `MCX:YYYY` calendar separately validates today's morning/evening sessions;
+a missing or invalid calendar for today still fails explicitly.
+Daily contract locks and open-position contract checks are retained. Intraday
+positions are closed, not carried or transferred to another contract.
 
 The jobs alert on missing observed candles and continue, as requested. On
 restart, missed observed candles are reconstructed for activation and the

@@ -183,20 +183,7 @@ def session_status(calendars, day):
     return dict(morning=True, evening=True, special=False)
 
 
-def trading_days_before_expiry(calendars, day, expiry):
-    if day > expiry:
-        raise ValueError("Contract has expired")
-    count = 0
-    current = day
-    while current < expiry:
-        status = session_status(calendars, current)
-        if status["morning"] or status["evening"] or status["special"]:
-            count += 1
-        current += timedelta(days=1)
-    return count
-
-
-def silver_contract(master, calendars, day):
+def silver_contract(master, day):
     columns = ("EXCH_ID", "SEGMENT", "INSTRUMENT", "UNDERLYING_SYMBOL",
                "SM_EXPIRY_DATE", "SECURITY_ID", "DISPLAY_NAME", "LOT_SIZE", "TICK_SIZE")
     if not set(columns).issubset(master.columns):
@@ -207,17 +194,10 @@ def silver_contract(master, calendars, day):
     matches["expiry"] = pd.to_datetime(matches["SM_EXPIRY_DATE"], errors="coerce").dt.date
     if matches["expiry"].isna().any():
         raise ValueError("Invalid Silver Micro expiry in instrument master")
-    matches = matches.loc[matches["expiry"] >= day].sort_values("expiry")
+    matches = matches.loc[matches["expiry"] > day + timedelta(days=7)].sort_values("expiry")
     if matches.empty or matches["expiry"].duplicated().any():
-        raise ValueError("Missing or duplicate active Silver Micro contracts")
-    nearest = matches.iloc[0]
-    days = trading_days_before_expiry(calendars, day, nearest["expiry"])
-    if days <= 7:
-        if len(matches) < 2:
-            raise ValueError("Next Silver Micro expiry is not listed")
-        row = matches.iloc[1]
-    else:
-        row = nearest
+        raise ValueError("Missing or duplicate Silver Micro contracts beyond seven calendar days")
+    row = matches.iloc[0]
     security_id = float(row["SECURITY_ID"])
     lot = float(row["LOT_SIZE"])
     tick = float(row["TICK_SIZE"]) / 100
